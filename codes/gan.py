@@ -6,6 +6,7 @@ import generators
 import data
 import visualizer
 import time
+import argparse
 
 def calculate_losses(d_model, g_model, mode, **kwargs):
     """
@@ -133,6 +134,30 @@ def calculate_losses(d_model, g_model, mode, **kwargs):
 
     return d_loss, g_loss
 
+def print_fake_sample_summary(g_model, label, num_samples=5000):
+    """Print simple diagnostics so mode collapse is visible in terminal output."""
+    with torch.no_grad():
+        fake = g_model.sample_fake(num_samples)
+
+    if fake.dim() == 1:
+        left = (fake < -1).float().mean().item()
+        middle = ((fake >= -1) & (fake <= 1)).float().mean().item()
+        right = (fake > 1).float().mean().item()
+        print(
+            f"{label} fake samples: "
+            f"min={fake.min().item():.3f}, max={fake.max().item():.3f}, "
+            f"mean={fake.mean().item():.3f}, std={fake.std().item():.3f}, "
+            f"left(<-1)={left:.2%}, middle={middle:.2%}, right(>1)={right:.2%}"
+        )
+    else:
+        means = fake.mean(dim=0)
+        stds = fake.std(dim=0)
+        print(
+            f"{label} fake samples: "
+            f"x_mean={means[0].item():.3f}, y_mean={means[1].item():.3f}, "
+            f"x_std={stds[0].item():.3f}, y_std={stds[1].item():.3f}"
+        )
+
 def run_experiment(exp_num):
     # 建立真實資料分佈物件。
     data_dist = data.RealDataDistribution()
@@ -140,7 +165,7 @@ def run_experiment(exp_num):
     x_smooth = torch.linspace(data_dist.x_min, data_dist.x_max, 500)
     p_data_smooth = data_dist.get_p_data_1d(x_smooth)
 
-    print("Running Experiment")
+    print(f"Running Experiment {exp_num}")
 
     if exp_num == 1:
         # 實驗一:最陽春組合 —— 單神經元判別器 + 固定單峰生成器(只訓練 D)。
@@ -228,19 +253,11 @@ def run_experiment(exp_num):
 
         # 訓練完畫圖:這次生成器是離散取樣,所以用「散點+密度估計」的方式呈現假資料。
         visualizer.plot_gan_curves_approx(x_smooth, p_data_smooth, g_model, d_model, "Exp 3 1D Full GAN Game Equilibrium", "exp3_result.png")
+        print_fake_sample_summary(g_model, "Exp 3")
 
     elif exp_num == 4:
         # 實驗四:把整個 GAN 搬到 2D 空間(資料是平面座標 (x, y))。
         # 重點在比較「雙重黎曼和」與「蒙地卡羅」兩種積分法的執行速度。
-        d_model = discriminators.DoubleNeuronD(input_dim=2)
-        g_model = generators.DoubleNeuronG(output_dim=2)
-        
-        # --- CODE START ---
-        # 跟實驗三一樣,D 和 G 各自一個優化器,只是這次資料變成 2D。
-        optimizer_D = optim.Adam(d_model.parameters(), lr=0.02)
-        optimizer_G = optim.Adam(g_model.parameters(), lr=0.02)
-        # --- CODE END ---
-
         # ticks:單一軸上的 200 個刻度;用 meshgrid 把 x、y 兩軸交叉成 200×200 的格子。
         ticks = torch.linspace(data_dist.x_min, data_dist.x_max, 200)
         X, Y = torch.meshgrid(ticks, ticks, indexing='ij')
@@ -249,61 +266,60 @@ def run_experiment(exp_num):
         # delta_v:每一小格的面積 dA = dx*dy =(刻度間距)的平方。
         delta_v = (ticks[1] - ticks[0]) ** 2
 
-        # time.time() 記錄開始時間,迴圈跑完再相減,就能量出這段訓練花了幾秒。
-        start = time.time()
-        for _ in range(1000):
-            # --- CODE START ---
-            # 用「雙重黎曼和」計算真資料積分的版本。訓練流程跟實驗三一模一樣:輪流更新 D 和 G。
-            # 1. 更新判別器 D
-            optimizer_D.zero_grad()
-            d_loss, _ = calculate_losses(d_model, g_model, "riemann_2d",
-                                         X_grid=X, Y_grid=Y, p_data_2d=p_data_2d,
-                                         delta_A=delta_v, M_samples=200)
-            d_loss.backward()
-            optimizer_D.step()
+        def train_2d_gan(integration_mode):
+            """Train one fresh 2D GAN so runtime comparisons do not share model state."""
+            d_model = discriminators.DoubleNeuronD(input_dim=2)
+            g_model = generators.DoubleNeuronG(output_dim=2)
 
-            # 2. 更新生成器 G(D 更新過了,要重算 g_loss)
-            optimizer_G.zero_grad()
-            _, g_loss = calculate_losses(d_model, g_model, "riemann_2d",
-                                         X_grid=X, Y_grid=Y, p_data_2d=p_data_2d,
-                                         delta_A=delta_v, M_samples=200)
-            g_loss.backward()
-            optimizer_G.step()
-            # --- CODE END ---
-        time_riemann = time.time() - start
+            # 跟實驗三一樣,D 和 G 各自一個優化器,只是這次資料變成 2D。
+            optimizer_D = optim.Adam(d_model.parameters(), lr=0.02)
+            optimizer_G = optim.Adam(g_model.parameters(), lr=0.02)
+
+            start = time.time()
+            for _ in range(1000):
+                optimizer_D.zero_grad()
+                if integration_mode == "riemann_2d":
+                    d_loss, _ = calculate_losses(d_model, g_model, "riemann_2d",
+                                                 X_grid=X, Y_grid=Y, p_data_2d=p_data_2d,
+                                                 delta_A=delta_v, M_samples=200)
+                else:
+                    d_loss, _ = calculate_losses(d_model, g_model, "monte_carlo_2d",
+                                                 data_dist=data_dist, M_samples=200,
+                                                 total_area=data_dist.total_area)
+                d_loss.backward()
+                optimizer_D.step()
+
+                optimizer_G.zero_grad()
+                if integration_mode == "riemann_2d":
+                    _, g_loss = calculate_losses(d_model, g_model, "riemann_2d",
+                                                 X_grid=X, Y_grid=Y, p_data_2d=p_data_2d,
+                                                 delta_A=delta_v, M_samples=200)
+                else:
+                    _, g_loss = calculate_losses(d_model, g_model, "monte_carlo_2d",
+                                                 data_dist=data_dist, M_samples=200,
+                                                 total_area=data_dist.total_area)
+                g_loss.backward()
+                optimizer_G.step()
+
+            return d_model, g_model, time.time() - start
+
+        # 分開訓練兩組 fresh model,避免 Monte Carlo 接在 Riemann 後面繼續訓練造成比較不公平。
+        _, _, time_riemann = train_2d_gan("riemann_2d")
         print("Double Riemann calculation finished")
-        
-        start = time.time()
-        for _ in range(1000):
-            # --- CODE START ---
-            # 改用「蒙地卡羅」計算真資料積分的版本,其餘訓練流程完全相同。
-            # 之後比較 time_riemann 與 time_mc,就能看出蒙地卡羅是否比雙重黎曼和快。
-            # 1. 更新判別器 D
-            optimizer_D.zero_grad()
-            d_loss, _ = calculate_losses(d_model, g_model, "monte_carlo_2d",
-                                         data_dist=data_dist, M_samples=200,
-                                         total_area=data_dist.total_area)
-            d_loss.backward()
-            optimizer_D.step()
 
-            # 2. 更新生成器 G
-            optimizer_G.zero_grad()
-            _, g_loss = calculate_losses(d_model, g_model, "monte_carlo_2d",
-                                         data_dist=data_dist, M_samples=200,
-                                         total_area=data_dist.total_area)
-            g_loss.backward()
-            optimizer_G.step()
-            # --- CODE END ---
-        time_mc = time.time() - start
+        d_model_mc, g_model_mc, time_mc = train_2d_gan("monte_carlo_2d")
         print("Monte Carlo calculation finished")
+        print(f"Riemann time: {time_riemann:.4f}s")
+        print(f"Monte Carlo time: {time_mc:.4f}s")
+        if time_mc > 0:
+            print(f"Speedup: {time_riemann / time_mc:.2f}x")
         
         # 畫 3D 圖時改用較稀疏的 50×50 格子(點太多會畫很慢且雜亂)。
         ticks_3d = torch.linspace(data_dist.x_min, data_dist.x_max, 50)
         X_3d, Y_3d = torch.meshgrid(ticks_3d, ticks_3d, indexing='ij')
         p_data_2d_3d = data_dist.get_p_data_2d(X_3d, Y_3d)
-        visualizer.plot_gan_curves_2d_approx(X_3d, Y_3d, p_data_2d_3d, g_model, d_model, "Exp 4 2D GAN Space Optimization Analysis", "exp4_3d_result.png")
-
-        #TODO: Report and comment the runtimes of time_riemann and time_mc
+        visualizer.plot_gan_curves_2d_approx(X_3d, Y_3d, p_data_2d_3d, g_model_mc, d_model_mc, "Exp 4 2D GAN Space Optimization Analysis", "exp4_3d_result.png")
+        print_fake_sample_summary(g_model_mc, "Exp 4 Monte Carlo 2D")
 
 # =====================================================================
 #  以下是 BONUS(加分題)。都是獨立的函式,不會影響上面必做的實驗一~四。
@@ -463,12 +479,34 @@ def run_bonus_sample_size(M_list=(50, 200, 1000), runs_per_M=3):
     print("Bonus 2 (sample size) finished")
 
 
-if __name__ == "__main__":
-    # 直接執行這個檔案時,依序跑實驗 1~4(range(1, 5) 產生 1,2,3,4)。
+def main():
+    parser = argparse.ArgumentParser(description="Run the calculus GAN experiments.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--required", action="store_true", help="Run experiments 1-4 only. This is the default.")
+    group.add_argument("--bonus", action="store_true", help="Run bonus experiments only.")
+    group.add_argument("--all", action="store_true", help="Run required and bonus experiments.")
+    group.add_argument("--experiment", type=int, choices=range(1, 5), metavar="N", help="Run one required experiment: 1, 2, 3, or 4.")
+    args = parser.parse_args()
+
+    if args.experiment:
+        run_experiment(args.experiment)
+        return
+
+    if args.bonus:
+        run_bonus_activation()
+        run_bonus_seed_variation()
+        run_bonus_sample_size()
+        return
+
+    # 預設只跑必做實驗,避免助教只想檢查 required code 時被迫等待 bonus。
     for i in range(1, 5):
         run_experiment(i)
 
-    # ===== 執行 BONUS(加分題)=====
-    run_bonus_activation()       # BONUS:Sigmoid vs ReLU 激活函數比較
-    run_bonus_seed_variation()   # BONUS 1:不固定種子,多次結果差異
-    run_bonus_sample_size()      # BONUS 2:加大 M_samples 的穩定性分析
+    if args.all:
+        run_bonus_activation()
+        run_bonus_seed_variation()
+        run_bonus_sample_size()
+
+
+if __name__ == "__main__":
+    main()
